@@ -23,7 +23,7 @@
 - **Fast under rapid dragging.** 3x supersampling + LANCZOS, 25+ pre-rendered frames, Per-Monitor DPI Aware V2. Crisp text on HiDPI, no stutter.
 - **Configurable.** Radii, trigger distance, opacity (0-100), supersampling and cancel margin all live in `folders.json`.
 - **Per-app exclusions.** Match by process name or window title, with `*mind*.exe`-style wildcards. The tray menu can sample the app under the cursor and add it automatically.
-- **Tray resident.** Reload config, view exclusions, open the log, quit (or `Ctrl+Alt+Shift+Q`).
+- **Tray resident.** Reload config, view exclusions, open the log, quit (or `Ctrl+Alt+Shift+Q`). The icon re-registers itself after an Explorer restart / taskbar rebuild, retries every 3 s if startup beat Explorer, and a single-instance mutex prevents duplicate icons.
 - **Auditable local log.** Every gesture and pass-through is written to `logs/radial.log` with rotation. **The app never connects to the network and uploads nothing.**
 - **Edge-aware.** Near a screen edge the wheel center is clamped, and rendering and hit-testing share the same coordinates — no "point at one cell, open another".
 

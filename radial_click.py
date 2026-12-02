@@ -598,6 +598,12 @@ USER32.GetCursorPos.argtypes = [ctypes.POINTER(POINT)]
 USER32.GetCursorPos.restype = w.BOOL
 USER32.MessageBoxW.argtypes = [w.HWND, w.LPCWSTR, w.LPCWSTR, w.UINT]
 USER32.MessageBoxW.restype = ctypes.c_int
+# win32gui 没有 SetTimer/KillTimer；ctypes 直调必须显式声明指针宽参数，
+# 否则 64 位下 HWND / ID 会被按 int 截断，定时器静默失效。
+USER32.SetTimer.argtypes = [w.HWND, ctypes.c_void_p, w.UINT, ctypes.c_void_p]
+USER32.SetTimer.restype = ctypes.c_void_p
+USER32.KillTimer.argtypes = [w.HWND, ctypes.c_void_p]
+USER32.KillTimer.restype = w.BOOL
 KERNEL32.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
 KERNEL32.OpenProcess.restype = w.HANDLE
 KERNEL32.QueryFullProcessImageNameW.argtypes = [
@@ -622,6 +628,14 @@ HHOOK = None
 HWND_HOST = None
 HWND_WHEEL = None
 TRAY_MSG = win32con.WM_USER + 100
+TRAY_ID = 0
+TRAY_TIP = "右键轮盘菜单 · 右键托盘：设置 / 退出"
+TRAY_HICON = None       # 图标句柄全局持有，供任务栏重建时复用
+TRAY_ADDED = False      # 托盘图标当前是否已注册成功
+TRAY_TIMER_ID = 1       # 启动兜底定时器：每 3 秒检查一次，失败自动补注册
+# Explorer 重启 / 任务栏重建时系统向所有顶层窗口广播此消息，必须重新 NIM_ADD。
+# 旧实现只在启动时注册一次，Explorer 一重启图标就永久消失 —— 这是"有时不见"的主因。
+WM_TASKBARCREATED = win32gui.RegisterWindowMessage("TaskbarCreated")
 HOTKEY_QUIT = 100
 STATE = None
 _HOOK_CALLBACK_REF = None
@@ -686,13 +700,18 @@ def _wheel_update(selected):
 
 def _quit_sequence():
     """退出：清理资源，通知两个线程的消息循环结束。"""
+    global TRAY_ADDED
     try:
         if HHOOK:
             USER32.UnhookWindowsHookEx(HHOOK)
     except Exception:
         pass
     try:
-        win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (HWND_HOST, 0))
+        if HWND_HOST:
+            USER32.KillTimer(HWND_HOST, TRAY_TIMER_ID)
+        if TRAY_ADDED and HWND_HOST:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_DELETE, (HWND_HOST, TRAY_ID))
+            TRAY_ADDED = False
     except Exception:
         pass
     try:
@@ -921,7 +940,46 @@ def probe_excluded_app():
     threading.Thread(target=worker, daemon=True).start()
 
 
+def tray_add(reason="启动"):
+    """注册托盘图标。任务栏重建 / 开机自启过早失败时由调用方重试。"""
+    global TRAY_ADDED, TRAY_HICON
+    if not HWND_HOST:
+        return False
+    if TRAY_HICON is None:
+        TRAY_HICON = load_app_icon(32) or win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+    data = (HWND_HOST, TRAY_ID,
+            win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
+            TRAY_MSG, TRAY_HICON, TRAY_TIP)
+    try:
+        win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, data)
+        TRAY_ADDED = True
+        log(f"[托盘] 图标已添加（{reason}）")
+        return True
+    except Exception as e:
+        # 图标已存在时 NIM_ADD 会失败，用 NIM_MODIFY 兜底刷新
+        try:
+            win32gui.Shell_NotifyIcon(win32gui.NIM_MODIFY, data)
+            TRAY_ADDED = True
+            log(f"[托盘] 图标已刷新（{reason}）")
+            return True
+        except Exception:
+            TRAY_ADDED = False
+            log(f"[警告] 托盘图标添加失败（{reason}）：{e}")
+            return False
+
+
 def host_wndproc(hwnd, msg, wparam, lparam):
+    if WM_TASKBARCREATED and msg == WM_TASKBARCREATED:
+        # Explorer 重启后旧图标随任务栏一起消失，必须重新注册
+        log("[托盘] 检测到任务栏重建（Explorer 重启），重新添加图标")
+        TRAY_ADDED = False
+        tray_add("任务栏重建")
+        return 0
+    if msg == win32con.WM_TIMER and wparam == TRAY_TIMER_ID:
+        # 开机自启时 Explorer 可能尚未就绪，NIM_ADD 会失败；定时补注册
+        if not TRAY_ADDED:
+            tray_add("定时重试")
+        return 0
     if msg == TRAY_MSG and lparam == win32con.WM_RBUTTONUP:
         menu = win32gui.CreatePopupMenu()
         win32gui.AppendMenu(menu, win32con.MF_STRING, 1, "设置 · 打开文件夹配置")
@@ -1189,7 +1247,7 @@ def hook_thread_main():
 
 def ui_thread_main():
     """UI 线程：创建窗口 + 泵消息，处理显示/高亮/打开。"""
-    global HWND_HOST, HWND_WHEEL, UI_THREAD_ID
+    global HWND_HOST, HWND_WHEEL, UI_THREAD_ID, TRAY_HICON
     UI_THREAD_ID = threading.get_ident()
     pythoncom.CoInitialize()
     hinst = win32api.GetModuleHandle(None)
@@ -1232,21 +1290,18 @@ def ui_thread_main():
 
     # 托盘（用自定义图标）
     try:
-        hicon = load_app_icon(32) or win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
+        TRAY_HICON = load_app_icon(32) or win32gui.LoadIcon(0, win32con.IDI_APPLICATION)
         # 给 host 窗口也设置图标（Alt+Tab / 任务管理器等处显示）
         try:
-            win32gui.SendMessage(HWND_HOST, win32con.WM_SETICON, 1, hicon)  # ICON_BIG
-            win32gui.SendMessage(HWND_HOST, win32con.WM_SETICON, 0, hicon)  # ICON_SMALL
+            win32gui.SendMessage(HWND_HOST, win32con.WM_SETICON, 1, TRAY_HICON)  # ICON_BIG
+            win32gui.SendMessage(HWND_HOST, win32con.WM_SETICON, 0, TRAY_HICON)  # ICON_SMALL
         except Exception:
             pass
-        win32gui.Shell_NotifyIcon(win32gui.NIM_ADD, (
-            HWND_HOST, 0,
-            win32gui.NIF_ICON | win32gui.NIF_MESSAGE | win32gui.NIF_TIP,
-            TRAY_MSG, hicon, "右键轮盘菜单 · 右键托盘：设置 / 退出"
-        ))
-        log("[信息] 自定义托盘图标已加载。")
+        tray_add("启动")
+        # 开机自启时 Explorer 可能还没准备好；失败后由定时器每 3 秒补注册
+        USER32.SetTimer(HWND_HOST, TRAY_TIMER_ID, 3000, None)
     except Exception as e:
-        log(f"[警告] 托盘图标创建失败：{e}")
+        log(f"[警告] 托盘初始化失败：{e}")
 
     try:
         win32gui.RegisterHotKey(HWND_HOST, HOTKEY_QUIT,
@@ -1365,7 +1420,39 @@ def set_dpi_aware():
             pass
 
 
+_SINGLE_INSTANCE_HANDLE = None
+
+
+def acquire_single_instance():
+    """命名 Mutex 防止多开：多实例会叠加/覆盖托盘图标，右键钩子也会互相打架。
+    返回 (句柄, 是否已有实例)；检测本身失败时一律放行，绝不因此阻断程序。"""
+    try:
+        k32 = ctypes.windll.kernel32
+        k32.CreateMutexW.argtypes = [ctypes.c_void_p, w.BOOL, w.LPCWSTR]
+        k32.CreateMutexW.restype = w.HANDLE
+        h = k32.CreateMutexW(None, True, "Local\\QuickerRadialMenu_SingleInstance")
+        if not h:
+            return None, False
+        if k32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
+            k32.CloseHandle(h)
+            return None, True
+        return h, False
+    except Exception:
+        return None, False
+
+
 def main():
+    global _SINGLE_INSTANCE_HANDLE
+    h, already = acquire_single_instance()
+    if already:
+        log("[警告] 已有实例在运行，本次启动退出（避免托盘图标重复）。")
+        try:
+            USER32.MessageBoxW(0, "右键轮盘菜单已经在运行（托盘区）。\n请不要重复启动。",
+                               "右键轮盘菜单", 0x40 | 0x1000 | 0x40000)
+        except Exception:
+            pass
+        return
+    _SINGLE_INSTANCE_HANDLE = h
     log("=" * 46)
     log("[启动] 右键轮盘菜单程序启动")
     set_dpi_aware()
